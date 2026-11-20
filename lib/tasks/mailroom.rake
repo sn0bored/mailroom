@@ -5,12 +5,16 @@ namespace :mailroom do
       result = PostmarkSetup.new.configure!
       puts "Postmark server #{result[:server_id]} (#{result[:server_name]}) now posts inbound mail to #{result[:public_host]}."
       puts "Inbound address for registrar forwarders: #{result[:inbound_address]}"
+    rescue PostmarkSetup::SetupError => e
+      abort "mailroom:postmark:configure: #{e.message.chomp(".")}. Check ~/.mailroom/env."
     end
 
     desc "Ask Postmark to retry every inbound message it gave up on"
     task retry_failed: :environment do
       result = PostmarkSetup.new.retry_failed!
       puts "Postmark failed inbound messages: #{result[:failed]}, retried: #{result[:retried]}"
+    rescue PostmarkSetup::SetupError => e
+      abort "mailroom:postmark:retry_failed: #{e.message.chomp(".")}. Check ~/.mailroom/env."
     end
   end
 

@@ -31,6 +31,26 @@ class PostmarkSetupTest < ActiveSupport::TestCase
     assert_raises(ArgumentError) { PostmarkSetup.new(token: "t", client: FakeClient.new).configure!(public_host: nil, password: "p") }
   end
 
+  test "configure turns Postmark's bad-token error into a setup error that names the setting" do
+    client = FakeClient.new
+    def client.update_server_info(_) = raise(Postmark::InvalidApiKeyError.new(401, "{}", {}))
+    error = assert_raises(PostmarkSetup::SetupError) do
+      PostmarkSetup.new(token: "wrong", client: client).configure!(public_host: "mailroom.example.org", password: "pw")
+    end
+    assert_includes error.message, "POSTMARK_SERVER_TOKEN"
+    assert_includes error.message, "not the account token"
+  end
+
+  test "retry_failed does not read a refused listing as nothing failed" do
+    bad_token = ->(_method, _path) { { "ErrorCode" => 10, "Message" => "Request does not contain a valid Server token." } }
+    error = assert_raises(PostmarkSetup::SetupError) { PostmarkSetup.new(token: "wrong", http: bad_token).retry_failed! }
+    assert_equal PostmarkSetup::BAD_TOKEN, error.message
+
+    other = ->(_method, _path) { { "ErrorCode" => 1, "Message" => "Something else." } }
+    error = assert_raises(PostmarkSetup::SetupError) { PostmarkSetup.new(token: "t", http: other).retry_failed! }
+    assert_includes error.message, "Something else"
+  end
+
   test "retry_failed asks Postmark for each parked message" do
     calls = []
     http = lambda do |method, path|

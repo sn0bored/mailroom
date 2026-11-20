@@ -31,7 +31,7 @@ registrar catch-all          Postmark inbound           Mailroom (Rails, SQLite)
 
 ## Add a domain in five minutes
 
-1. Add the domain in Mailroom (`bin/rails mailroom:domains:add NAMES=example.org` or the Domains page).
+1. Add the domain in Mailroom (`NAMES=example.org bin/mailroom-task mailroom:domains:add` or the Domains page).
 2. At your registrar, create a catch-all email forwarder: `*@example.org` → the inbound address the
    Domains page shows (`<hash>@inbound.postmarkapp.com`). Namecheap's free email forwarding, for
    example, does this without touching MX records. Keep any existing forwarders for addresses that
@@ -109,20 +109,32 @@ names no single recipient, `To` and `Cc` decide.
 
 ## Setup
 
-Requirements: Ruby 3.3, SQLite 3, a Postmark account with inbound processing (the server token is
-all Mailroom needs; it never asks for your account token), and a public HTTPS URL for the webhook.
+Requirements: Ruby 3.3 (any version manager that puts it on `PATH`), SQLite 3, a Postmark account with
+inbound processing (the server token is all Mailroom needs; it never asks for your account token), and
+a public HTTPS URL for the webhook. To try it on a laptop first, without Postmark, use the development
+setup in [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ```bash
 git clone https://github.com/sn0bored/mailroom && cd mailroom
 bundle install
-cp .env.example ~/.mailroom/env   # fill it in; see the comments in the file
+mkdir -p ~/.mailroom && chmod 700 ~/.mailroom
+cp .env.example ~/.mailroom/env && chmod 600 ~/.mailroom/env
+# Fill in ~/.mailroom/env before going on. Nothing starts without the first two:
+#   SECRET_KEY_BASE               bin/rails secret
+#   RAILS_INBOUND_EMAIL_PASSWORD  32+ characters: openssl rand -hex 24
+# and mailroom:postmark:configure needs these two:
+#   MAILROOM_PUBLIC_HOST          the public hostname the webhook arrives on
+#   POSTMARK_SERVER_TOKEN         from Postmark: Servers > your server > API Tokens
 bin/mailroom-task db:prepare
 bin/mailroom-task assets:precompile
 EMAIL=you@example.org PASSWORD='...' bin/mailroom-task mailroom:owner:create
-bin/mailroom-task mailroom:postmark:configure   # points the webhook at you, turns on raw email, prints the inbound address
 NAME=agent SCOPES=mail:read,mail:write,mail:draft bin/mailroom-task mailroom:api_key:create
+bin/mailroom-task mailroom:postmark:configure   # points the webhook at you, turns on raw email, prints the inbound address
 bin/mailroom-server
 ```
+
+`bin/mailroom-server` should print two `Listening on` lines, one per port. [AGENT_SETUP.md](AGENT_SETUP.md)
+step 3 writes the whole env file, secrets generated, in one go.
 
 `bin/mailroom-server` starts two listeners, both on `127.0.0.1` only:
 
@@ -130,6 +142,10 @@ bin/mailroom-server
 |---|---|---|---|
 | internal | `MAILROOM_PORT` (3100) | inbox, MCP, API | a private path only: your tailnet, or an SSH tunnel |
 | public | `MAILROOM_PUBLIC_PORT` (e.g. 3101) | the Postmark webhook and `/up` | the public tunnel or reverse proxy |
+
+MCP and the API work over plain HTTP on the internal port. The web inbox expects HTTPS in front of it
+(Tailscale Serve or a TLS proxy): over plain `http://127.0.0.1:3100`, signing in redirects to `https://`
+and fails.
 
 Only a connection accepted on `127.0.0.1` at the internal port reaches the inbox, MCP or API. No header
 can grant that. Headers can only take it away: a request Funnel forwarded, or one whose nearest

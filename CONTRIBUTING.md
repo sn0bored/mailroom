@@ -19,6 +19,7 @@ bundle install
 cp .env.example .env            # reference only — not auto-loaded in dev/test; the suite needs nothing from it
 bin/rails db:prepare
 bin/rails test                  # the suite runs without a Postmark account
+EMAIL=you@example.org PASSWORD='...' bin/rails mailroom:owner:create   # a login for the dev inbox
 bin/dev                         # http://localhost:3100, the internal listener (MAILROOM_PORT)
 ```
 
