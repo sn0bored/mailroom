@@ -24,7 +24,9 @@ class BlockedSenderTest < ActiveSupport::TestCase
     BlockedSender.create!(pattern: "boss@blocked.example")
     BlockedSender.create!(pattern: "sender.example.net")
     [ "<@relay.example:boss@blocked.example>", "boss@blocked.example.", "boss+x@blocked.example",
-      '"x@y"@sender.example.net', "x\\@y@sender.example.net", "<alice@sender.example.net>" ].each do |address|
+      '"x@y"@sender.example.net', "x\\@y@sender.example.net", "<alice@sender.example.net>",
+      '"boss"@blocked.example', "boss@blocked.example..", "boss@blocked\u200B.example", "<@a:@b:boss@blocked.example>",
+      "<@a,@b:boss@blocked.example>" ].each do |address|
       assert BlockedSender.blocks?(address), address
     end
     assert BlockedSender.blocks?([ "fine@example.org", "alice@sender.example.net" ])

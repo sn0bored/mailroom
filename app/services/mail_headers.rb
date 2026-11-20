@@ -24,10 +24,12 @@ module MailHeaders
     nil
   end
 
-  # Every address any From header names, parsed and scanned, for checking sender blocks: a blank,
-  # malformed or second From can't hide a blocked sender.
+  # Every address any From header names, for checking sender blocks: a blank, malformed or second
+  # From can't hide a blocked sender. A From the Mail gem can't parse is scanned for anything
+  # address-shaped; one it can parse gives only its addresses, so a display name or comment that
+  # mentions a blocked address doesn't block the real sender.
   def self.from_addresses(raw)
-    from_values(raw).flat_map { |value| parsed_addresses(value) + value.scan(ADDRESS_LIKE) }.map(&:downcase).uniq
+    from_values(raw).flat_map { |value| parsed_addresses(value).presence || value.scan(ADDRESS_LIKE) }.map(&:downcase).uniq
   end
 
   def self.from_values(raw)

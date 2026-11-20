@@ -510,6 +510,16 @@ class IntakeMailboxTest < ActiveSupport::TestCase
     end
   end
 
+  test "a blocked address in a display name or comment doesn't block the real sender" do
+    BlockedSender.create!(pattern: "blocked.example")
+    [ '"Help (x@blocked.example)" <alice@sender.example.net>', "alice@sender.example.net (re x@blocked.example)" ].each_with_index do |from, i|
+      message = receive_source("X-Original-To: abc123hash@inbound.postmarkapp.com\n" +
+                               forwarded_source.sub("From: Alice Example <alice@sender.example.net>", "From: #{from}")
+                                               .sub("Message-ID: <sample-0001", "Message-ID: <display-#{i}"))
+      assert_equal [ "alice@sender.example.net", false ], [ message.from_address, message.blocked? ], from
+    end
+  end
+
   test "mail too deep to parse still keeps the sender's block" do
     BlockedSender.create!(pattern: "sender.example.net")
     body = +""
