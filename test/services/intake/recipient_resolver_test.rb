@@ -369,11 +369,163 @@ class Intake::RecipientResolverTest < ActiveSupport::TestCase
     assert_includes result.trace, { "header" => "catch_all_mx_host_missing", "address" => "mx9.elsewhere.example.net" }
   end
 
-  test "an MX host that also names the host's outbound hop fails closed" do
-    # mailhost.example.net matches the redirect's outbound hop first, whose for is the inbound address.
+  test "an MX host that also names the host's delivery hop below the mailbox stamp fails closed" do
+    # The outbound hop above Delivered-To is skipped, but the LMTP hop by store1.mailhost.example.net
+    # sits below it and names the mailbox, so it is taken as the MX hop and the mailbox stays.
     result = resolve_hosted(mailboxes: { "info@example.org" => "mailhost.example.net" })
     assert_equal "info@example.org", result.primary
     assert_equal "hdr:Delivered-To", result.routed_via
+    assert_includes result.trace, { "header" => "Received", "address" => "info@example.org" }
+  end
+
+  # A host whose forwarders share the MX servers' parent domain (fwd-02.fwd.mailhost.example.net and
+  # mxs-04.mailhost.example.net), whose delivery hops carry bare internal names, and whose MX hop
+  # takes mail from the host's own spam relay.
+  SHARED_PARENT_SOURCE = <<~EML.freeze
+    Received: by p-inbound.inbound.postmarkapp.com (Postfix, from userid 996) id 67828453CA2; Fri, 20 Nov 2026 12:00:06 +0000 (UTC)
+    Received: from fwd-02.fwd.mailhost.example.net (fwd-02.fwd.mailhost.example.net [192.0.2.30])
+        by p-inbound.inbound.postmarkapp.com (Postfix) with ESMTPS id 0696043C60A
+        for <abc123hash@inbound.postmarkapp.com>; Fri, 20 Nov 2026 12:00:05 +0000 (UTC)
+    Received: from fwd-02.fwd.mailhost.example.net (localhost [127.0.0.1])
+        by fwd-02.fwd.mailhost.example.net (Postfix) with ESMTP id 4jVt9b5t8sz3Ff
+        for <abc123hash@inbound.postmarkapp.com>; Fri, 20 Nov 2026 07:00:05 -0500 (EST)
+    Received: from aa26cf6f7f6a (unknown [10.0.15.96])
+        by fwd-02.fwd.mailhost.example.net (Postfix) with ESMTP id 4jVt9b5W5gz314
+        for <abc123hash@inbound.postmarkapp.com>; Fri, 20 Nov 2026 07:00:05 -0500 (EST)
+    Delivered-To: info@example.org
+    Received: from DIR-02 ([10.0.14.136])
+        by aa26cf6f7f6a with LMTP id 0GLyJVN1:P1 (envelope-from <alice@sender.example.net>)
+        for <info@example.org>; Fri, 20 Nov 2026 12:00:04 +0000
+    Received: from mxs-04.mailhost.example.net ([10.0.14.136])
+        by DIR-02 with LMTP id 0GLyJVN1 (envelope-from <alice@sender.example.net>)
+        for <info@example.org>; Fri, 20 Nov 2026 12:00:04 +0000
+    Received: from relay.filter.example.com (relay.filter.example.com [198.51.100.24])
+        by mxs-04.mailhost.example.net (Postfix) with ESMTP id 4jVt9b4NH0z3hhTF
+        for <careers@example.org>; Fri, 20 Nov 2026 07:00:04 -0500 (EST)
+    X-Original-To: <careers@example.org>
+    Received: from mail.sender.example.net (mail.sender.example.net [203.0.113.10])
+        by relay.filter.example.com (Postfix) with ESMTPS id 4jVt9b1DRszFpX6
+        for <careers@example.org>; Fri, 20 Nov 2026 12:00:03 +0000
+    X-Spam-Status: No, score=0.2
+    From: Alice Example <alice@sender.example.net>
+    Date: Fri, 20 Nov 2026 12:00:00 +0000
+    Subject: Application for the platform role
+    Message-ID: <hosted-0002@sender.example.net>
+    To: Careers Team <careers@example.org>
+    MIME-Version: 1.0
+    Content-Type: text/plain; charset=UTF-8
+
+    Sent to careers@, delivered to the catch-all mailbox, forwarded by the host's own forwarders.
+  EML
+  SHARED_PARENT = { "info@example.org" => "mailhost.example.net" }.freeze
+
+  def shared_parent_sent_to_mailbox
+    SHARED_PARENT_SOURCE.gsub("careers@example.org", "info@example.org").tap { |s| assert_not_equal SHARED_PARENT_SOURCE, s }
+  end
+
+  test "an MX host shared with the host's forwarders still finds the MX hop below the mailbox stamp" do
+    result = resolve_hosted(SHARED_PARENT_SOURCE, mailboxes: SHARED_PARENT)
+    assert_equal "careers@example.org", result.primary
+    assert_equal "catch-all:Received", result.routed_via
+    assert_not result.trace.any? { |t| t["header"] == "catch_all_mx_host_missing" }
+  end
+
+  test "with a shared MX host, mail sent to the mailbox stays there whatever the sender planted" do
+    plants = "Delivered-To: info@example.org\n" + PLANTED_X_ORIGINAL_TO +
+             "Received: from x by mx9.mailhost.example.net with ESMTP for <ceo@example.org>; Fri, 20 Nov 2026 12:00:00 +0000\n"
+    result = resolve_hosted(shared_parent_sent_to_mailbox.sub("X-Spam-Status:", plants + "X-Spam-Status:"), mailboxes: SHARED_PARENT)
+    assert_equal "info@example.org", result.primary
+    assert_equal "hdr:Delivered-To", result.routed_via
+    assert_includes result.trace, { "header" => "Received", "address" => "info@example.org" }
+
+    assert_equal "ceo@example.org", resolve_hosted(shared_parent_sent_to_mailbox.sub("X-Spam-Status:", plants + "X-Spam-Status:")).primary,
+                 "without the MX host the planted lines win; this is the residual the setting closes"
+  end
+
+  test "a mailbox stamp the sender plants below the MX hop does not move where the search starts" do
+    plants = "Delivered-To: info@example.org\n" \
+             "Received: from x by mx9.mailhost.example.net with ESMTP for <ceo@example.org>; Fri, 20 Nov 2026 12:00:00 +0000\n"
+    result = resolve_hosted(SHARED_PARENT_SOURCE.sub("X-Spam-Status:", plants + "X-Spam-Status:"), mailboxes: SHARED_PARENT)
+    assert_equal "careers@example.org", result.primary
+  end
+
+  # Hosts copy the sender's MAIL FROM into their own lines, e.g. LMTP's (envelope-from <...>), without
+  # escaping parentheses inside a quoted local part.
+  def with_mail_from(source, local_part)
+    source.gsub("(envelope-from <alice@sender.example.net>)", "(envelope-from <\"#{local_part}\"@sender.example.net>)")
+          .tap { |s| assert_not_equal source, s }
+  end
+
+  test "a MAIL FROM that closes the host's comment adds no by or for clause to its line" do
+    source = with_mail_from(SHARED_PARENT_SOURCE, "x) by mxs-04.mailhost.example.net for ceo@example.org (y")
+    [ SHARED_PARENT, { "info@example.org" => "mxs-04.mailhost.example.net" } ].each do |mailboxes|
+      assert_equal "careers@example.org", resolve_hosted(source, mailboxes: mailboxes).primary, mailboxes.inspect
+    end
+    sent_to_mailbox = source.gsub("careers@example.org", "info@example.org")
+    assert_equal "info@example.org", resolve_hosted(sent_to_mailbox, mailboxes: SHARED_PARENT).primary
+  end
+
+  test "a MAIL FROM cannot replace or swallow the for clause of a delivery hop that carries the MX name" do
+    parent = { "info@example.org" => "mailhost.example.net" }
+    assert_equal "info@example.org", resolve_hosted(with_mail_from(hosted_source, "x) for ceo@example.org (y"), mailboxes: parent).primary
+
+    swallow = with_mail_from(hosted_source, "x(y").sub("To: Careers Team <careers@example.org>", "To: ceo@example.org")
+    assert_equal "info@example.org", resolve_hosted(swallow, mailboxes: parent).primary
+  end
+
+  test "a HELO name of by does not hide the MX hop's own by clause" do
+    plant = "Received: from x by mx1.mailhost.example.net with ESMTP id p for <ceo@example.org>; Fri, 13 Nov 2026 09:00:00 +0000\n"
+    helo_by = hosted_source.sub("Received: from mail.sender.example.net (mail.sender.example.net [203.0.113.10])",
+                                "Received: from by (mail.sender.example.net [203.0.113.10])")
+                           .sub("X-Spam-Status:", plant + "X-Spam-Status:")
+    assert_not_equal hosted_source, helo_by
+    assert_equal "careers@example.org", resolve_hosted(helo_by, mailboxes: MX_HOST).primary
+
+    no_helo = hosted_source.sub("Received: from mail.sender.example.net (mail.sender.example.net [203.0.113.10])",
+                                "Received: from (mail.sender.example.net [203.0.113.10])")
+    assert_equal "careers@example.org", resolve_hosted(no_helo, mailboxes: MX_HOST).primary, "a from clause with only a comment"
+  end
+
+  test "a MAIL FROM in an Exim hop cannot move mail to another owned domain" do
+    source = <<~EML
+      Received: from cpanel.host.example.net (cpanel.host.example.net [192.0.2.50])
+      \tby p-inbound.inbound.postmarkapp.com (Postfix) with ESMTPS id 1A2B3C
+      \tfor <abc123hash@inbound.postmarkapp.com>; Fri, 20 Nov 2026 12:00:05 +0000 (UTC)
+      Received: from mail.sender.example.net ([203.0.113.10]:41000 helo=mail.sender.example.net)
+      \tby cpanel.host.example.net with esmtps  (TLS1.3) tls TLS_AES_256_GCM_SHA384
+      \t(Exim 4.96.2)
+      \t(envelope-from <"x) for boss@example.net (y"@sender.example.net>)
+      \tid 1tXyZ-0000ab-1c
+      \tfor careers@example.org; Fri, 20 Nov 2026 12:00:04 +0000
+      From: alice@sender.example.net
+      To: careers@example.org
+      Subject: hi
+
+      body
+    EML
+    result = Intake::RecipientResolver.call(Mail.new(HASH + source), owned_names: %w[example.org example.net])
+    assert_equal "careers@example.org", result.primary
+    assert_not_includes result.matches, "boss@example.net"
+  end
+
+  test "an ambiguous Received between the mailbox stamp and the MX hop keeps the mailbox" do
+    unclosed = SHARED_PARENT_SOURCE.sub("(envelope-from <alice@sender.example.net>)", "(envelope-from <\"alice@sender.example.net>)")
+    extra = SHARED_PARENT_SOURCE.sub("with LMTP id 0GLyJVN1:P1", "with LMTP id 0GLyJVN1:P1 by mxs-04.mailhost.example.net for <ceo@example.org>")
+    [ unclosed, extra ].each do |source|
+      assert_not_equal SHARED_PARENT_SOURCE, source
+      result = resolve_hosted(source, mailboxes: SHARED_PARENT)
+      assert_equal "info@example.org", result.primary
+      assert_includes result.trace, { "header" => "catch_all_ambiguous_received", "address" => "info@example.org" }
+    end
+  end
+
+  test "with a shared MX host and several recipients on its hop, the host's fields above it count, then To" do
+    source = SHARED_PARENT_SOURCE.sub("\n    for <careers@example.org>; Fri, 20 Nov 2026 07:00:04", "\n    Fri, 20 Nov 2026 07:00:04")
+                                 .sub("To: Careers Team <careers@example.org>", "To: press@example.org, careers@example.org")
+    assert_not_equal SHARED_PARENT_SOURCE, source
+    result = resolve_hosted(source, mailboxes: SHARED_PARENT)
+    assert_equal "press@example.org", result.primary, "the relay's X-Original-To sits below the MX hop and is not read"
+    assert_equal "catch-all:To", result.routed_via
   end
 
   test "an MX host matches by label, not by bare suffix" do

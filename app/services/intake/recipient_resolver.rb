@@ -24,10 +24,11 @@ module Intake
     # X-Sieve-Redirected-From: those name the forwarding mailbox or its destination, never the
     # original recipient.
     ORIGINAL_RECIPIENT_HEADERS = %w[X-Original-To X-Gm-Original-To X-Delivered-To Envelope-To X-Envelope-To Delivered-To].freeze
-    RECEIVED_FOR = /\bfor\s+<?([^\s<>;,]+@[^\s<>;,]+)>?/i
-    RECEIVED_FOR_LIST = /\bfor\s+((?:<?[^\s<>;,()@]+@[^\s<>;,()@]+>?[\s,]*)+)/i
+    # The for clause a host writes is the last clause before the date. Text the sender chose (the HELO
+    # name, the MAIL FROM) lands in earlier positions, so only the final clause counts.
+    FINAL_FOR = /(?:\A|\s)for\s+((?:<?[^\s<>;,()@]+@[^\s<>;,()@]+>?[\s,]*)+)\z/i
     ADDRESS = /[A-Z0-9._%+'-]+@[A-Z0-9.-]+\.[A-Z]{2,}/i
-    RECEIVED_BY = /(?:\A|[\s(])by\s+([^\s;()]+)/i
+    Hop = Struct.new(:by_host, :recipients, :ambiguous)
     # A message to thousands of our addresses should not store thousands of matches.
     MAX_MATCHES = 50
     MAX_TRACE = 100
@@ -58,7 +59,7 @@ module Intake
     def resolve
       envelope = fields_in_document_order.flat_map do |name, value|
         if name.casecmp?("Received")
-          received_after_by(value).scan(RECEIVED_FOR).flatten.map { |address| [ "Received", address.downcase ] }
+          received_hop(value).recipients.map { |address| [ "Received", address ] }
         elsif (header = ENVELOPE_HEADERS.find { |known| known.casecmp?(name) })
           extract(value).map { |address| [ header, address ] }
         else
@@ -101,10 +102,22 @@ module Intake
     # worse than a forged To: mail really sent to the mailbox can be relabelled by a trace header
     # the sender planted below the MX hop, and so can mail whose MX hop names several recipients.
     #
-    # With the domain's MX host set, the topmost Received by that host is the MX hop and is final:
-    # its single "for" wins even when it names the mailbox, and nothing below it is read. If it
-    # names no single recipient, only the host-written fields above it count, then To/Cc. If no
-    # hop matches, or it names an address off this domain, the mailbox stays (fail closed).
+    # With the domain's MX host set, the MX hop is the topmost Received by that host at or below
+    # the topmost trace field naming the mailbox. The host's forwarding hops sit above where it
+    # delivered to the mailbox, so they never count, even when they share the MX's parent domain.
+    # Headers the sender wrote sit below the real MX hop, so they can't move that starting point up
+    # past it. Inside the host's own lines, text copied from the SMTP session (HELO, MAIL FROM) is
+    # never read as a clause (received_hop), and if any Received from the starting point down to the
+    # MX hop is still ambiguous, the mailbox stays.
+    #
+    # The MX hop is final: its single "for" wins even when it names the mailbox, and nothing below it
+    # is read. If it names no single recipient, only the host-written fields above it count, then
+    # To/Cc. If it names an address off this domain, the mailbox stays. If no hop by that host is
+    # found the mailbox stays too, but only while the sender planted none: the setting has to name a
+    # host the real MX hop carries, or a Received planted below can match instead. A delivery hop
+    # below the mailbox stamp that carries the MX host's name matches first and keeps the mailbox,
+    # so name the MX server itself in that case. When the host writes nothing naming the mailbox, a
+    # stamp the sender planted can move the starting point down; that gets no more than a forged To.
     def look_past_catch_all_mailbox(result)
       mailbox = result.primary
       domain = domain_of(mailbox)
@@ -113,9 +126,14 @@ module Intake
       trace = result.trace + [ { "header" => "catch_all_mailbox", "address" => mailbox } ]
 
       if mx_host
-        mx_index = fields.index { |header, _, by_hosts| header == "Received" && by_hosts.any? { |host| host_matches?(host, mx_host) } }
-        if mx_index.nil?
+        delivered = fields.index { |_, addresses, _, _| addresses.include?(mailbox) } || 0
+        below = fields.drop(delivered).index { |header, _, by_hosts, _| header == "Received" && by_hosts.any? { |host| host_matches?(host, mx_host) } }
+        if below.nil?
           return keep(result, trace + [ { "header" => "catch_all_mx_host_missing", "address" => mx_host } ])
+        end
+        mx_index = delivered + below
+        if fields[delivered..mx_index].any? { |_, _, _, ambiguous| ambiguous }
+          return keep(result, trace + [ { "header" => "catch_all_ambiguous_received", "address" => mailbox } ])
         end
         mx_for = fields[mx_index][1]
         if mx_for.size == 1
@@ -126,7 +144,7 @@ module Intake
         fields = fields.first(mx_index)
       end
 
-      hit = fields.flat_map { |header, addresses, _| addresses.map { |address| [ header, address ] } }
+      hit = fields.flat_map { |header, addresses, _, _| addresses.map { |address| [ header, address ] } }
                   .find { |_, address| domain_of(address) == domain && address != mailbox } ||
             ADDRESS_HEADERS.flat_map { |name| addresses_in(name) }.find { |_, address| domain_of(address) == domain }
       return keep(result, trace) if hit.nil? || hit[1] == mailbox
@@ -149,14 +167,15 @@ module Intake
       header_values(name).flat_map { |value| extract(value).map { |address| [ name, address ] } }
     end
 
-    # [header, addresses, by-hosts] for each trace field, top down.
+    # [header, addresses, by-hosts, ambiguous] for each trace field, top down. A Received hop counts
+    # only with a single recipient: one listing several does not say which this copy was for.
     def trace_fields
       fields_in_document_order.filter_map do |name, value|
         if name.casecmp?("Received")
-          clean = received_tokens(value)
-          [ "Received", received_for(clean), clean.scan(RECEIVED_BY).flatten.map { |host| host.downcase.chomp(".") } ]
+          hop = received_hop(value)
+          [ "Received", hop.recipients.size == 1 ? hop.recipients : [], [ hop.by_host ].compact, hop.ambiguous ]
         elsif (header = ORIGINAL_RECIPIENT_HEADERS.find { |known| known.casecmp?(name) })
-          [ header, extract(value), [] ]
+          [ header, extract(value), [], false ]
         end
       end
     end
@@ -179,22 +198,35 @@ module Intake
       end
     end
 
-    # The single recipient a Received hop names. A hop listing several recipients does not say
-    # which one this copy was for, so it counts for nothing.
-    def received_for(value)
-      list = received_after_by(value)[RECEIVED_FOR_LIST, 1]
-      addresses = list.to_s.scan(ADDRESS).map(&:downcase).uniq
-      addresses.size == 1 ? addresses : []
+    # Reads one Received field the way its host wrote it: the host after the first "by" clause and
+    # the recipients of the final "for" clause before the date. The client's HELO name follows
+    # "from" and is the sender's choice, so a "by" there is not a clause. A field with another "by"
+    # or "for" after its by clause, or whose comments or quoted strings never close, carries text
+    # the sender steered into it and is ambiguous.
+    def received_hop(value)
+      clean, closed = received_tokens(value)
+      last = clean.rindex(";")
+      tokens = (last ? clean[0...last] : clean).split
+      by = by_position(tokens)
+      return Hop.new(nil, [], !closed) if by.nil? || tokens[by + 1].nil?
+
+      rest = tokens[(by + 2)..]
+      recipients = rest.join(" ")[FINAL_FOR, 1].to_s.scan(ADDRESS).map(&:downcase).uniq
+      extra = rest.any? { |token| token.casecmp?("by") } || rest.count { |token| token.casecmp?("for") } > 1
+      Hop.new(tokens[by + 1].downcase.chomp("."), recipients, !closed || extra)
     end
 
-    def received_after_by(value)
-      clean = received_tokens(value)
-      match = RECEIVED_BY.match(clean)
-      match ? clean[match.end(0)..].split(";", 2).first.to_s : ""
+    def by_position(tokens)
+      start = tokens.first&.casecmp?("from") ? 2 : 0
+      (start...tokens.size).find { |i| tokens[i].casecmp?("by") } ||
+        (1 if start == 2 && tokens[1].casecmp?("by")) # "from (comment) by host": no HELO name
     end
 
-    # Comments can nest and both comments and quoted strings allow escaped characters.
-    # Replace them with whitespace so removing one cannot join two tokens into a clause.
+    # Comments can nest, and both comments and quoted strings allow escaped characters. Each is
+    # replaced with whitespace so removing one cannot join two tokens into a clause. A quoted string
+    # inside a comment is opaque too: hosts copy the MAIL FROM into comments such as
+    # (envelope-from <"a) b"@example.net>) without escaping its parentheses. The second value says
+    # whether every comment and quoted string was closed.
     def received_tokens(value)
       clean = +""
       depth = 0
@@ -205,22 +237,22 @@ module Intake
           escaped = false
         elsif (depth.positive? || quoted) && char == "\\"
           escaped = true
+        elsif quoted
+          quoted = false if char == '"'
+        elsif char == '"'
+          quoted = true
+          clean << " " if depth.zero?
         elsif depth.positive?
           depth += 1 if char == "("
           depth -= 1 if char == ")"
-        elsif quoted
-          quoted = false if char == '"'
         elsif char == "("
           depth = 1
-          clean << " "
-        elsif char == '"'
-          quoted = true
           clean << " "
         else
           clean << char
         end
       end
-      clean
+      [ clean, depth.zero? && !quoted ]
     end
 
     def domain_of(address) = address.to_s.split("@").last.to_s
