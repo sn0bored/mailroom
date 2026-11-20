@@ -9,8 +9,10 @@ module Intake
   #
   # Envelope headers are read from the top of the message down. Every hop prepends, so the top was
   # written last, by the hops nearest us; anything the sender wrote sits below the first hop that
-  # received it. The first owned envelope address from the top wins, so a Delivered-To the sender
-  # planted can't beat the ingress's or the forwarder's own headers and move mail to another domain.
+  # received it. The first field from the top that names an owned domain locks the domain, even when
+  # its local part can't be read, so a Delivered-To the sender planted can't beat the ingress's or
+  # the forwarder's own headers and move mail to another domain. When no host field names one,
+  # To/Cc decide, which the sender wrote.
   #
   # A domain that keeps a hosted catch-all mailbox and auto-forwards it here is different: the
   # host stamps that mailbox on everything (Delivered-To, its last Received hop), so every message
@@ -24,11 +26,18 @@ module Intake
     # X-Sieve-Redirected-From: those name the forwarding mailbox or its destination, never the
     # original recipient.
     ORIGINAL_RECIPIENT_HEADERS = %w[X-Original-To X-Gm-Original-To X-Delivered-To Envelope-To X-Envelope-To Delivered-To].freeze
-    # The for clause a host writes is the last clause before the date. Text the sender chose (the HELO
-    # name, the MAIL FROM) lands in earlier positions, so only the final clause counts.
-    FINAL_FOR = /(?:\A|\s)for\s+((?:<?[^\s<>;,()@]+@[^\s<>;,()@]+>?[\s,]*)+)\z/i
     ADDRESS = /[A-Z0-9._%+'-]+@[A-Z0-9.-]+\.[A-Z]{2,}/i
-    Hop = Struct.new(:by_host, :recipients, :ambiguous)
+    # Envelope headers and for clauses carry whatever local part the host accepted (=, #, /, UTF-8 and
+    # so on). They are read after quoted strings and comments are blanked, so an "@" inside a quoted
+    # local part never counts; such a recipient still names its domain.
+    ENVELOPE_ADDRESS = /[^\s<>;,()@"]+@[A-Z0-9.-]+\.[A-Z]{2,}/i
+    NAMED_DOMAIN = /@([A-Z0-9.-]+\.[A-Z]{2,})/i
+    # The for clause a host writes is the last clause before the date. Text the sender chose (the HELO
+    # name, the MAIL FROM) lands in earlier positions, so only the final clause counts. "< @domain>"
+    # is a recipient whose quoted local part was blanked.
+    FOR_ITEM = /(?:<\s*[^\s<>;,()@]*\s*@[^\s<>;,()@]+\s*>|[^\s<>;,()@]+@[^\s<>;,()@]+)/
+    FINAL_FOR = /(?:\A|\s)for\s+(#{FOR_ITEM}(?:[\s,]+#{FOR_ITEM})*)[\s,]*\z/i
+    Hop = Struct.new(:by_host, :recipients, :domains, :ambiguous)
     # A message to thousands of our addresses should not store thousands of matches.
     MAX_MATCHES = 50
     MAX_TRACE = 100
@@ -56,30 +65,53 @@ module Intake
 
     private
 
+    # The domain is locked by the first envelope field, from the top, that names an owned domain, even
+    # when its local part can't be read; every later choice stays on that domain. Reading stops at a
+    # Received line that can't be read with confidence, since anything below it may be the sender's.
     def resolve
-      envelope = fields_in_document_order.flat_map do |name, value|
-        if name.casecmp?("Received")
-          received_hop(value).recipients.map { |address| [ "Received", address ] }
-        elsif (header = ENVELOPE_HEADERS.find { |known| known.casecmp?(name) })
-          extract(value).map { |address| [ header, address ] }
-        else
-          []
-        end
-      end
+      envelope, locked, stopped = envelope_in_document_order
       addressed = ADDRESS_HEADERS.flat_map { |name| addresses_in(name) }
       trace = as_hashes((envelope + addressed).first(MAX_TRACE))
+      trace << { "header" => "received_ambiguous", "address" => stopped } if stopped
 
       owned_envelope = envelope.select { |_, a| owned?(a) }
       owned_addressed = addressed.select { |_, a| owned?(a) }
       matches = (owned_envelope + owned_addressed).map(&:last).uniq.first(MAX_MATCHES)
+      if locked
+        owned_envelope = owned_envelope.select { |_, a| domain_of(a) == locked }
+        owned_addressed = owned_addressed.select { |_, a| domain_of(a) == locked }
+      end
 
       if (hit = owned_envelope.first)
         Result.new(primary: hit[1], routed_via: "hdr:#{envelope_label(hit[1], owned_envelope)}", matches: matches, trace: trace)
       elsif (hit = owned_addressed.first)
         Result.new(primary: hit[1], routed_via: "to:#{hit[0]}", matches: matches, trace: trace)
       else
+        trace << { "header" => "domain_unreadable", "address" => locked } if locked
         Result.new(primary: nil, routed_via: "unrouted", matches: [], trace: trace)
       end
+    end
+
+    # [[header, address]...] top down, the locked domain, and the by host of the line reading stopped at.
+    def envelope_in_document_order
+      envelope = []
+      locked = nil
+      fields_in_document_order.each do |name, value|
+        if name.casecmp?("Received")
+          hop = received_hop(value)
+          return [ envelope, locked, hop.by_host.to_s ] if hop.ambiguous
+          found = hop.recipients.map { |address| [ "Received", address ] }
+          domains = hop.domains
+        elsif (header = ENVELOPE_HEADERS.find { |known| known.casecmp?(name) })
+          addresses, domains = envelope_addresses(value)
+          found = addresses.map { |address| [ header, address ] }
+        else
+          next
+        end
+        locked ||= domains.find { |domain| owned_domain?(domain) }
+        envelope.concat(found)
+      end
+      [ envelope, locked, nil ]
     end
 
     # The address comes from position; the label names the most specific envelope header that
@@ -175,7 +207,7 @@ module Intake
           hop = received_hop(value)
           [ "Received", hop.recipients.size == 1 ? hop.recipients : [], [ hop.by_host ].compact, hop.ambiguous ]
         elsif (header = ORIGINAL_RECIPIENT_HEADERS.find { |known| known.casecmp?(name) })
-          [ header, extract(value), [], false ]
+          [ header, envelope_addresses(value).first, [], false ]
         end
       end
     end
@@ -200,26 +232,37 @@ module Intake
 
     # Reads one Received field the way its host wrote it: the host after the first "by" clause and
     # the recipients of the final "for" clause before the date. The client's HELO name follows
-    # "from" and is the sender's choice, so a "by" there is not a clause. A field with another "by"
-    # or "for" after its by clause, or whose comments or quoted strings never close, carries text
-    # the sender steered into it and is ambiguous.
+    # "from" and is the sender's choice, so a "by" there is not a clause. The field is ambiguous,
+    # carrying text the sender steered into it, when a comment or quoted string never closes, when
+    # it has a second "by" or "for" clause, or when a "by" follows its last ";".
     def received_hop(value)
       clean, closed = received_tokens(value)
       last = clean.rindex(";")
       tokens = (last ? clean[0...last] : clean).split
-      by = by_position(tokens)
-      return Hop.new(nil, [], !closed) if by.nil? || tokens[by + 1].nil?
+      start = tokens.first&.casecmp?("from") ? 2 : 0
+      ambiguous = !closed || tokens.drop(start).count { |token| token.casecmp?("by") } > 1 ||
+                  (last && clean[(last + 1)..].split.any? { |token| token.casecmp?("by") })
+      by = by_position(tokens, start)
+      return Hop.new(nil, [], [], ambiguous ? true : false) if by.nil? || tokens[by + 1].nil?
 
       rest = tokens[(by + 2)..]
-      recipients = rest.join(" ")[FINAL_FOR, 1].to_s.scan(ADDRESS).map(&:downcase).uniq
-      extra = rest.any? { |token| token.casecmp?("by") } || rest.count { |token| token.casecmp?("for") } > 1
-      Hop.new(tokens[by + 1].downcase.chomp("."), recipients, !closed || extra)
+      ambiguous ||= tokens[by + 1].casecmp?("by") || rest.count { |token| token.casecmp?("for") } > 1
+      clause = rest.join(" ")[FINAL_FOR, 1].to_s
+      Hop.new(tokens[by + 1].downcase.chomp("."), clause.scan(ENVELOPE_ADDRESS).map(&:downcase).uniq,
+              clause.scan(NAMED_DOMAIN).flatten.map(&:downcase).uniq, ambiguous ? true : false)
+    rescue StandardError
+      Hop.new(nil, [], [], true)
     end
 
-    def by_position(tokens)
-      start = tokens.first&.casecmp?("from") ? 2 : 0
+    def by_position(tokens, start)
       (start...tokens.size).find { |i| tokens[i].casecmp?("by") } ||
-        (1 if start == 2 && tokens[1].casecmp?("by")) # "from (comment) by host": no HELO name
+        (1 if start == 2 && tokens[1]&.casecmp?("by")) # "from (comment) by host": no HELO name
+    end
+
+    # Addresses and the domains named in an envelope header, read like a for clause.
+    def envelope_addresses(value)
+      clean, = received_tokens(value.to_s)
+      [ clean.scan(ENVELOPE_ADDRESS).map(&:downcase).uniq, clean.scan(NAMED_DOMAIN).flatten.map(&:downcase).uniq ]
     end
 
     # Comments can nest, and both comments and quoted strings allow escaped characters. Each is
@@ -267,11 +310,9 @@ module Intake
       value.to_s.scan(ADDRESS).map(&:downcase).uniq
     end
 
-    def owned?(address)
-      domain = address.split("@").last.to_s
-      return false if domain == Mailroom::POSTMARK_INBOUND_DOMAIN
-      @owned.include?(domain)
-    end
+    def owned?(address) = owned_domain?(address.split("@").last.to_s)
+
+    def owned_domain?(domain) = domain != Mailroom::POSTMARK_INBOUND_DOMAIN && @owned.include?(domain)
 
     def as_hashes(trace)
       trace.map { |header, address| { "header" => header, "address" => address } }

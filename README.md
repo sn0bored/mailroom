@@ -110,9 +110,10 @@ address on the same domain. It can never move mail to another domain. With step 
 the first `Received` by that server at or below the first line naming `info@`. Headers the sender
 adds sit below the real MX line, so they can't move it. In the host's own lines Mailroom reads only
 the first `by` clause and the final `for` clause, so the text a host copies from the sender (the
-HELO name, the envelope sender) can't add either, and a line it can't read with confidence keeps the
-mail on `info@`. The recipient on the MX line is final, even when it is `info@`, and nothing below
-that line is read. When the line names no single recipient, `To` and `Cc` decide.
+HELO name, the envelope sender and recipient) can't add either. A line it can't read with confidence
+between the `info@` line and the MX line keeps the mail on `info@`. The recipient on the MX line is
+final, even when it is `info@`, and nothing below that line is read. When the line names no single
+recipient, `To` and `Cc` decide.
 
 The name in step 4 has to match the host's real MX line. One that matches none of the host's lines
 lets a line the sender planted match instead. After setting it, send a test message to another

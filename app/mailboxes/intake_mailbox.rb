@@ -156,15 +156,19 @@ class IntakeMailbox < ApplicationMailbox
     )
   end
 
+  # A blocked sender stays blocked even when routing fails, so a crafted header can't dodge the block.
   def store_fallback(error)
     Rails.logger.error("[intake] inbound_email #{inbound_email.id} failed: #{error.class}")
     return if Message.exists?(inbound_email_id: inbound_email.id)
+    from = (Array(mail.from).first.to_s.downcase.presence rescue nil)
     Message.create!(
       inbound_email: inbound_email,
       routed_via: "error",
       received_at: Time.current,
       parse_error: error.class.name,
-      subject: (mail.subject rescue nil)
+      subject: (mail.subject rescue nil),
+      from_address: from,
+      blocked: (BlockedSender.blocks?(from) rescue false)
     )
   rescue StandardError => e
     Rails.logger.error("[intake] fallback store failed for inbound_email #{inbound_email.id}: #{e.class}")

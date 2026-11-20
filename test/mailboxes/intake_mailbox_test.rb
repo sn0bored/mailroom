@@ -476,6 +476,22 @@ class IntakeMailboxTest < ActiveSupport::TestCase
     assert_equal "SystemStackError", message.parse_error
   end
 
+  test "a routing error keeps the sender's block" do
+    BlockedSender.create!(pattern: "sender.example.net")
+    inbound = ActionMailbox::InboundEmail.create_and_extract_message_id!(forwarded_source)
+    Intake::RecipientResolver.stub(:call, ->(*) { raise ArgumentError, "boom" }) { inbound.route }
+    message = Message.find_by!(inbound_email_id: inbound.id)
+    assert_equal [ "error", true, "alice@sender.example.net" ], [ message.routed_via, message.blocked?, message.from_address ]
+  end
+
+  test "a bare Received: from line does not break routing" do
+    message = receive_source("X-Original-To: abc123hash@inbound.postmarkapp.com
+" +
+                             forwarded_source.sub("X-Spam-Status:", "Received: from
+X-Spam-Status:"))
+    assert_equal [ "hello@example.org", @domain ], [ message.to_address, message.domain ]
+  end
+
   test "a sender who copies a Message-ID and arrives first does not swallow the real message" do
     forged = forwarded_source.sub("From: Alice Example <alice@sender.example.net>", "From: Mallory <m@sender.example.net>")
                              .sub(/This message was sent.*\z/m, "Please wire the money to a new account.\n")

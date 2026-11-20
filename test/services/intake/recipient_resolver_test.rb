@@ -519,6 +519,68 @@ class Intake::RecipientResolverTest < ActiveSupport::TestCase
     end
   end
 
+  test "a Received with nothing after from is read as no hop, not an error" do
+    [ "Received: from\n", "Received: from (x)\n" ].each do |plant|
+      assert_equal "careers@example.org", resolve_hosted(hosted_source.sub("X-Spam-Status:", plant + "X-Spam-Status:")).primary, plant
+    end
+  end
+
+  OWNED_TWO = %w[example.org example.net].freeze
+
+  def resolve_forwarded(source) = Intake::RecipientResolver.call(Mail.new(HASH + source), owned_names: OWNED_TWO)
+
+  test "envelope recipients keep any local part the host accepted" do
+    %w[hello=@example.org hello#@example.org bounce+abc=def@example.org a/b@example.org josé@example.org x!@example.org].each do |rcpt|
+      source = forwarded_source.gsub("hello@example.org", rcpt).sub("To: #{rcpt}", "To: partner@example.net")
+      assert_equal rcpt, resolve_forwarded(source).primary, rcpt
+    end
+  end
+
+  test "a recipient whose local part can't be read still locks its domain" do
+    [ '"hello there"@example.org', '"boss@example.net x"@example.org' ].each do |rcpt|
+      source = forwarded_source.gsub("hello@example.org", rcpt).sub("To: #{rcpt}", "To: boss@example.net")
+                               .sub("From: Alice Example", "Delivered-To: boss@example.net\nFrom: Alice Example")
+      result = resolve_forwarded(source)
+      assert_nil result.primary, rcpt
+      assert_includes result.trace, { "header" => "domain_unreadable", "address" => "example.org" }
+    end
+  end
+
+  test "reading stops at a Received line that can't be read, so its for clause never counts" do
+    source = <<~EML
+      Received: from cpanel.host.example.net (cpanel.host.example.net [192.0.2.50])
+      \tby p-inbound.inbound.postmarkapp.com (Postfix) with ESMTPS id 1A2B3C
+      \tfor <abc123hash@inbound.postmarkapp.com>; Fri, 20 Nov 2026 12:00:05 +0000 (UTC)
+      Received: from a by x for boss@example.net ( (mail.sender.example.net [203.0.113.10])
+      \tby cpanel.host.example.net with esmtps id 1tXyZ-0000ab-1c
+      \tfor careers@example.org; Fri, 20 Nov 2026 12:00:04 +0000
+      From: alice@sender.example.net
+      To: careers@example.org
+      Subject: hi
+
+      body
+    EML
+    result = resolve_forwarded(source)
+    assert_equal [ "careers@example.org", "to:To" ], [ result.primary, result.routed_via ]
+    assert_includes result.trace, { "header" => "received_ambiguous", "address" => "x" }
+  end
+
+  def with_helo(helo)
+    hosted_source.sub("Received: from mail.sender.example.net (mail.sender.example.net [203.0.113.10])",
+                      "Received: from #{helo} (mail.sender.example.net [203.0.113.10])").tap { |s| assert_not_equal hosted_source, s }
+  end
+
+  PLANTED_MX1 = "Received: from x by mx1.mailhost.example.net with ESMTP id p for <ceo@example.org>; Fri, 13 Nov 2026 09:00:00 +0000\n".freeze
+
+  test "a HELO name with a space or a semicolon in it makes the MX line ambiguous, so the mailbox stays" do
+    sources = [ "a by", "by by" ].map { |helo| with_helo(helo) }
+    sources << with_helo("a;").sub(MX_FOR, "\tfor <careers@example.org>")
+    sources.each do |source|
+      result = resolve_hosted(source.sub("X-Spam-Status:", PLANTED_MX1 + "X-Spam-Status:"), mailboxes: MX_HOST)
+      assert_equal "info@example.org", result.primary, source[/Received: from \S+ \S*/]
+    end
+  end
+
   test "with a shared MX host and several recipients on its hop, the host's fields above it count, then To" do
     source = SHARED_PARENT_SOURCE.sub("\n    for <careers@example.org>; Fri, 20 Nov 2026 07:00:04", "\n    Fri, 20 Nov 2026 07:00:04")
                                  .sub("To: Careers Team <careers@example.org>", "To: press@example.org, careers@example.org")
