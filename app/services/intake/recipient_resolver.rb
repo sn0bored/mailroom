@@ -34,8 +34,8 @@ module Intake
     NAMED_DOMAIN = /@([A-Z0-9.-]+\.[A-Z]{2,})/i
     # The for clause a host writes is the last clause before the date. Text the sender chose (the HELO
     # name, the MAIL FROM) lands in earlier positions, so only the final clause counts. "< @domain>"
-    # is a recipient whose quoted local part was blanked.
-    FOR_ITEM = /(?:<\s*[^\s<>;,()@]*\s*@[^\s<>;,()@]+\s*>|[^\s<>;,()@]+@[^\s<>;,()@]+)/
+    # and a bare "@domain" (Exim writes no brackets) are recipients whose quoted local part was blanked.
+    FOR_ITEM = /(?:<\s*[^\s<>;,()@]*\s*@[^\s<>;,()@]+\s*>|[^\s<>;,()@]*@[^\s<>;,()@]+)/
     FINAL_FOR = /(?:\A|\s)for\s+(#{FOR_ITEM}(?:[\s,]+#{FOR_ITEM})*)[\s,]*\z/i
     Hop = Struct.new(:by_host, :recipients, :domains, :ambiguous)
     # A message to thousands of our addresses should not store thousands of matches.
@@ -68,6 +68,8 @@ module Intake
     # The domain is locked by the first envelope field, from the top, that names an owned domain, even
     # when its local part can't be read; every later choice stays on that domain. Reading stops at a
     # Received line that can't be read with confidence, since anything below it may be the sender's.
+    # If that happens before anything locked, the host's recipient may be in the unreadable line, so
+    # To/Cc don't decide either: the message is unrouted.
     def resolve
       envelope, locked, stopped = envelope_in_document_order
       addressed = ADDRESS_HEADERS.flat_map { |name| addresses_in(name) }
@@ -77,6 +79,7 @@ module Intake
       owned_envelope = envelope.select { |_, a| owned?(a) }
       owned_addressed = addressed.select { |_, a| owned?(a) }
       matches = (owned_envelope + owned_addressed).map(&:last).uniq.first(MAX_MATCHES)
+      owned_addressed = [] if stopped && locked.nil?
       if locked
         owned_envelope = owned_envelope.select { |_, a| domain_of(a) == locked }
         owned_addressed = owned_addressed.select { |_, a| domain_of(a) == locked }

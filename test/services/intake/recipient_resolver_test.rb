@@ -546,6 +546,36 @@ class Intake::RecipientResolverTest < ActiveSupport::TestCase
     end
   end
 
+  EXIM_FORWARDER = <<~EML.freeze
+    Received: from cpanel.host.example.net (cpanel.host.example.net [192.0.2.50])
+    \tby p-inbound.inbound.postmarkapp.com (Postfix) with ESMTPS id 1A2B3C
+    \tfor <abc123hash@inbound.postmarkapp.com>; Fri, 20 Nov 2026 12:00:05 +0000 (UTC)
+    Received: from mail.sender.example.net ([203.0.113.10]:41000 helo=mail.sender.example.net)
+    \tby cpanel.host.example.net with esmtps (Exim 4.96.2)
+    \t(envelope-from <alice@sender.example.net>)
+    \tid 1tXyZ-0000ab-1c
+    \tfor careers@example.org; Fri, 20 Nov 2026 12:00:04 +0000
+    Delivered-To: boss@example.net
+    From: alice@sender.example.net
+    To: boss@example.net
+    Subject: hi
+
+    body
+  EML
+
+  test "an Exim for clause with a bare quoted local part still locks its domain" do
+    result = resolve_forwarded(EXIM_FORWARDER.sub("for careers@example.org;", 'for "x y"@example.org;'))
+    assert_nil result.primary
+    assert_includes result.trace, { "header" => "domain_unreadable", "address" => "example.org" }
+    assert_equal "careers@example.org", resolve_forwarded(EXIM_FORWARDER).primary
+  end
+
+  test "when reading stops before any domain locked, To and Cc don't decide either" do
+    result = resolve_forwarded(EXIM_FORWARDER.sub("from mail.sender.example.net (", "from a( ("))
+    assert_nil result.primary
+    assert_equal "unrouted", result.routed_via
+  end
+
   test "reading stops at a Received line that can't be read, so its for clause never counts" do
     source = <<~EML
       Received: from cpanel.host.example.net (cpanel.host.example.net [192.0.2.50])
@@ -561,7 +591,7 @@ class Intake::RecipientResolverTest < ActiveSupport::TestCase
       body
     EML
     result = resolve_forwarded(source)
-    assert_equal [ "careers@example.org", "to:To" ], [ result.primary, result.routed_via ]
+    assert_nil result.primary, "nothing locked before the unreadable line, so To doesn't decide"
     assert_includes result.trace, { "header" => "received_ambiguous", "address" => "x" }
   end
 
