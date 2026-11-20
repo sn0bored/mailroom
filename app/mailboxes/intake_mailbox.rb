@@ -25,7 +25,7 @@ class IntakeMailbox < ApplicationMailbox
     probe = probe?(message)
     # A probe is our own mail coming back on purpose; anything else carrying our instance header is a loop.
     message.routed_via = "loop" if loop? && !probe
-    message.blocked = BlockedSender.blocks?(message.from_address)
+    message.blocked = blocked_sender?
     message.raw_body_digest = raw_body_digest
     # Same Message-ID, different content: different mail, stored and forwarded as usual, with a note.
     message.routing_trace = Array(message.routing_trace) + [ { "header" => "same_message_id", "address" => "message:#{same_id.first.id}" } ] if same_id.any?
@@ -173,9 +173,14 @@ class IntakeMailbox < ApplicationMailbox
     Rails.logger.error("[intake] fallback store failed for inbound_email #{inbound_email.id}: #{e.class}")
   end
 
-  # The paths that store a message without parsing it still record the sender and keep their block,
-  # read the same lenient way MessageBuilder reads it.
+  # The paths that store a message without parsing it still record the sender, read the same lenient
+  # way MessageBuilder reads it.
   def sender = (MailHeaders.sender_address(inbound_email.source) rescue nil)
 
-  def blocked_sender? = (BlockedSender.blocks?(sender) rescue false)
+  # Blocked when any address in any From header, or the one the Mail gem picks, is blocked.
+  def blocked_sender?
+    BlockedSender.blocks?(MailHeaders.from_addresses(inbound_email.source), (Array(mail.from) rescue []))
+  rescue StandardError
+    false
+  end
 end

@@ -12,16 +12,33 @@ module MailHeaders
     end
   end
 
-  # The first From header's address, lowercased, or nil. Read leniently: a From the Mail gem can't
-  # parse still names its sender, so a malformed one can't dodge a sender block.
+  ADDRESS_LIKE = /[^\s<>()",;:]+@[^\s<>()",;:]+/
+
+  # The first non-blank From header's address, lowercased, or nil. Read leniently: a From the Mail
+  # gem can't parse still names its sender.
   def self.sender_address(raw)
-    value = fields(raw).find { |name, _| name == "from" }&.last.to_s.dup.force_encoding(Encoding::UTF_8).scrub
-    parsed = begin
-      Array(Mail::Field.new("From", value).field.addresses).first
-    rescue StandardError
-      nil
+    from_values(raw).each do |value|
+      address = parsed_addresses(value).first || value[/<\s*([^<>\s]+@[^<>\s]+?)\s*>/, 1] || value[ADDRESS_LIKE]
+      return address.downcase if address.present?
     end
-    address = parsed || value[/<\s*([^<>\s]+@[^<>\s]+?)\s*>/, 1] || value[/[^\s<>()",;:]+@[^\s<>()",;:]+/]
-    address.to_s.downcase.presence
+    nil
+  end
+
+  # Every address any From header names, parsed and scanned, for checking sender blocks: a blank,
+  # malformed or second From can't hide a blocked sender.
+  def self.from_addresses(raw)
+    from_values(raw).flat_map { |value| parsed_addresses(value) + value.scan(ADDRESS_LIKE) }.map(&:downcase).uniq
+  end
+
+  def self.from_values(raw)
+    fields(raw).filter_map do |name, value|
+      value.dup.force_encoding(Encoding::UTF_8).scrub if name == "from" && value.strip.present?
+    end
+  end
+
+  def self.parsed_addresses(value)
+    Array(Mail::Field.new("From", value).field.addresses)
+  rescue StandardError
+    []
   end
 end

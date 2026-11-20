@@ -111,6 +111,8 @@ module Intake
           domains = hop.domains
         elsif (header = ENVELOPE_HEADERS.find { |known| known.casecmp?(name) })
           addresses, domains = envelope_addresses(value)
+          # One envelope field naming two of our domains can't say which one this copy was for.
+          return [ envelope, locked, header ] if domains.count { |domain| owned_domain?(domain) } > 1
           found = addresses.map { |address| [ header, address ] }
         else
           next
@@ -235,21 +237,23 @@ module Intake
     # recipients right after its one "for". The client's HELO name follows "from" and is the sender's
     # choice, so a "by" there is not a clause. The field is ambiguous, carrying text the sender
     # steered into it, when a comment or quoted string never closes; when it has a second "by" or
-    # "for" clause, a "for" with no address after it, or a "by" after its last ";"; or, on a line
-    # with a from clause (where HELO, MAIL FROM and RCPT text land), when a comment or quoted string
-    # hides a "by" or "for" word.
+    # "for" clause, a "for" with no address after it, a for clause naming more than one domain, or a
+    # "by" after its last ";"; or, on a line with a from clause (where HELO, MAIL FROM and RCPT text
+    # land), when a comment or quoted string hides a "by" or "for" word.
     def read_received(value)
       clean, closed, hidden = blank_comments_and_quotes(value)
       last = clean.rindex(";")
       tokens = (last ? clean[0...last] : clean).split
       start = tokens.first&.casecmp?("from") ? 2 : 0
+      # With no HELO name ("from (comment) by host"), the by clause sits at index 1, so count from there.
+      count_from = start == 2 && tokens[1]&.casecmp?("by") ? 1 : start
       by = by_position(tokens, start)
       by_host = by && tokens[by + 1]
       rest = by_host ? tokens[(by + 2)..] : []
       fors = rest.each_index.select { |i| rest[i].casecmp?("for") }
       ambiguous = [
         !closed,
-        tokens.drop(start).count { |token| token.casecmp?("by") } > 1,
+        tokens.drop(count_from).count { |token| token.casecmp?("by") } > 1,
         by_host&.casecmp?("by"),
         fors.size > 1,
         last && clean[(last + 1)..].split.any? { |token| token.casecmp?("by") },
@@ -260,6 +264,7 @@ module Intake
       items = fors.empty? ? [] : rest[(fors.first + 1)..].take_while { |token| token.include?("@") || token.match?(/\A[<>,]+\z/) }
       ambiguous ||= fors.any? && items.none? { |token| token.include?("@") }
       addresses, domains = addresses_and_domains(items.join(" "))
+      ambiguous ||= domains.size > 1
       Hop.new(by_host.downcase.chomp("."), addresses, domains, ambiguous)
     rescue StandardError
       Hop.new(nil, [], [], true)

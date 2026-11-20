@@ -479,13 +479,13 @@ class Intake::RecipientResolverTest < ActiveSupport::TestCase
     assert_equal "info@example.org", resolve_hosted(swallow, mailboxes: parent).primary
   end
 
-  test "a HELO name of by does not hide the MX hop's own by clause" do
+  test "a HELO name of by makes the MX line ambiguous, so a planted hop never wins" do
     plant = "Received: from x by mx1.mailhost.example.net with ESMTP id p for <ceo@example.org>; Fri, 13 Nov 2026 09:00:00 +0000\n"
     helo_by = hosted_source.sub("Received: from mail.sender.example.net (mail.sender.example.net [203.0.113.10])",
                                 "Received: from by (mail.sender.example.net [203.0.113.10])")
                            .sub("X-Spam-Status:", plant + "X-Spam-Status:")
     assert_not_equal hosted_source, helo_by
-    assert_equal "careers@example.org", resolve_hosted(helo_by, mailboxes: MX_HOST).primary
+    assert_equal "info@example.org", resolve_hosted(helo_by, mailboxes: MX_HOST).primary
 
     no_helo = hosted_source.sub("Received: from mail.sender.example.net (mail.sender.example.net [203.0.113.10])",
                                 "Received: from (mail.sender.example.net [203.0.113.10])")

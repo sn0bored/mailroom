@@ -499,6 +499,17 @@ class IntakeMailboxTest < ActiveSupport::TestCase
     assert_equal [ "alice@sender.example.net", true ], [ message.from_address, message.blocked? ]
   end
 
+  test "a blank or hidden From can't carry a blocked sender past the block" do
+    BlockedSender.create!(pattern: "sender.example.net")
+    { "blank-first" => "From:\nFrom: Alice Example <alice@sender.example.net>",
+      "bare-cr" => "From: Bob <bob@other.example>\rFrom: Alice Example <alice@sender.example.net>" }.each do |label, from|
+      message = receive_source("X-Original-To: abc123hash@inbound.postmarkapp.com\n" +
+                               forwarded_source.sub("From: Alice Example <alice@sender.example.net>", from)
+                                               .sub("Message-ID: <sample-0001", "Message-ID: <#{label}"))
+      assert message.blocked?, label
+    end
+  end
+
   test "mail too deep to parse still keeps the sender's block" do
     BlockedSender.create!(pattern: "sender.example.net")
     body = +""

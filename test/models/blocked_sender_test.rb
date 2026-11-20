@@ -20,6 +20,17 @@ class BlockedSenderTest < ActiveSupport::TestCase
     assert_not BlockedSender.blocks?(nil)
   end
 
+  test "an address's form can't hide it from a block" do
+    BlockedSender.create!(pattern: "boss@blocked.example")
+    BlockedSender.create!(pattern: "sender.example.net")
+    [ "<@relay.example:boss@blocked.example>", "boss@blocked.example.", "boss+x@blocked.example",
+      '"x@y"@sender.example.net', "x\\@y@sender.example.net", "<alice@sender.example.net>" ].each do |address|
+      assert BlockedSender.blocks?(address), address
+    end
+    assert BlockedSender.blocks?([ "fine@example.org", "alice@sender.example.net" ])
+    assert_not BlockedSender.blocks?("boss@blocked.example.org", "boss@sub.blocked.example", "", nil)
+  end
+
   test "rejects empty and malformed patterns" do
     [ nil, "", " ", "@example.net", "one@@example.net", "https://example.net", "a b@example.net", "example.net/path" ].each do |pattern|
       assert_not BlockedSender.new(pattern: pattern).valid?, pattern.inspect

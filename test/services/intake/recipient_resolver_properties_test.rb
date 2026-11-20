@@ -64,6 +64,23 @@ class Intake::RecipientResolverPropertiesTest < ActiveSupport::TestCase
     assert hop(value).ambiguous
   end
 
+  test "with no HELO name, a by later in the line still makes it ambiguous" do
+    line = "Received: from (x) (mail.sender.example.net [203.0.113.10])\n" \
+           "\tby mx1.mailhost.example.net (Postfix) with ESMTPS id 4hQ2Lk0Z9Lz1xyz envelope-from <a by mx9.example b>\n" \
+           "\tfor <careers@example.org>; Fri, 13 Nov 2026 09:00:03 +0000 (UTC)\n"
+    assert_equal "info@example.org", resolve(HASH + hosted_with_mx_line(line, plants: PLANTED_MX), mailboxes: MX_HOST).primary
+  end
+
+  test "a host field naming two domains never locks either" do
+    source = forwarded_source.sub("X-Original-To: <hello@example.org>\n", "")
+                             .gsub("for <hello@example.org>;", "for boss@example.net hello@example.org;")
+    assert_nil resolve(HASH + source).primary
+
+    two = forwarded_source.sub("X-Original-To: <hello@example.org>", "X-Original-To: boss@example.net, hello@example.org")
+                          .gsub("for <hello@example.org>;", "for <x>;")
+    assert_nil resolve(HASH + two.sub("To: hello@example.org", "To: boss@example.net")).primary
+  end
+
   test "with the MX host set, an MX hop whose one recipient can't be read keeps the mailbox" do
     source = hosted_source.sub("for <careers@example.org>; Fri, 13 Nov 2026 09:00:03", "for <\"x y\"@example.org>; Fri, 13 Nov 2026 09:00:03")
                           .sub("To: Careers Team <careers@example.org>", "To: ceo@example.org")
