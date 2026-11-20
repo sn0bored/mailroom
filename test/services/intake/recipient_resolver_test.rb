@@ -10,15 +10,18 @@ class Intake::RecipientResolverTest < ActiveSupport::TestCase
     test "Received ignores misleading clauses before by variant #{index}" do
       source = "Delivered-To: info@example.org\nReceived: #{prefix} by mx.example.net id sample for careers@example.org;\n" \
         "From: sender@example.net\nTo: info@example.org\nSubject: received\n\nbody"
-      [ {}, { "info@example.org" => "mx.example.net" }, { "info@example.org" => nil } ].each do |mailboxes|
+      # A by or for hidden in a comment or quoted string makes the line ambiguous, so the MX setting keeps the mailbox.
+      hidden = index < 3
+      { {} => "info@example.org", { "info@example.org" => "mx.example.net" } => (hidden ? "info@example.org" : "careers@example.org"),
+        { "info@example.org" => nil } => "careers@example.org" }.each do |mailboxes, expected|
         result = Intake::RecipientResolver.call(Mail.new(source), owned_names: %w[example.org], catch_all_mailboxes: mailboxes)
         assert_not_includes result.matches, "ceo@example.org"
-        assert_equal(mailboxes.empty? ? "info@example.org" : "careers@example.org", result.primary)
+        assert_equal expected, result.primary, mailboxes.inspect
       end
     end
   end
 
-  test "Received ignores escaped comments and strings after by" do
+  test "a for hidden in an escaped comment or string after by is never read, and the line fails closed" do
     [
       '(outer (escaped \\) for <ceo@example.org>) comment)',
       '"escaped \\" for <ceo@example.org>"'
@@ -26,8 +29,9 @@ class Intake::RecipientResolverTest < ActiveSupport::TestCase
       source = "Received: from sender.example.net by mx.example.net #{decoy} for <careers@example.org>;\n" \
         "To: info@example.org\n\nbody"
       result = Intake::RecipientResolver.call(Mail.new(source), owned_names: %w[example.org])
-      assert_equal "careers@example.org", result.primary
+      assert_nil result.primary
       assert_not_includes result.matches, "ceo@example.org"
+      assert_includes result.trace, { "header" => "received_ambiguous", "address" => "mx.example.net" }
     end
   end
 
@@ -456,10 +460,12 @@ class Intake::RecipientResolverTest < ActiveSupport::TestCase
           .tap { |s| assert_not_equal source, s }
   end
 
-  test "a MAIL FROM that closes the host's comment adds no by or for clause to its line" do
+  test "a MAIL FROM that hides a by or for clause in the host's comment makes its line ambiguous" do
     source = with_mail_from(SHARED_PARENT_SOURCE, "x) by mxs-04.mailhost.example.net for ceo@example.org (y")
     [ SHARED_PARENT, { "info@example.org" => "mxs-04.mailhost.example.net" } ].each do |mailboxes|
-      assert_equal "careers@example.org", resolve_hosted(source, mailboxes: mailboxes).primary, mailboxes.inspect
+      result = resolve_hosted(source, mailboxes: mailboxes)
+      assert_equal "info@example.org", result.primary, mailboxes.inspect
+      assert_includes result.trace, { "header" => "catch_all_ambiguous_received", "address" => "info@example.org" }
     end
     sent_to_mailbox = source.gsub("careers@example.org", "info@example.org")
     assert_equal "info@example.org", resolve_hosted(sent_to_mailbox, mailboxes: SHARED_PARENT).primary
@@ -504,7 +510,7 @@ class Intake::RecipientResolverTest < ActiveSupport::TestCase
       body
     EML
     result = Intake::RecipientResolver.call(Mail.new(HASH + source), owned_names: %w[example.org example.net])
-    assert_equal "careers@example.org", result.primary
+    assert_nil result.primary, "the line hides a for, so it can't be read and nothing locked above it"
     assert_not_includes result.matches, "boss@example.net"
   end
 

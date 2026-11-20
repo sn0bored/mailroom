@@ -109,11 +109,13 @@ then relabel mail sent to `info@` itself, or mail sent to several addresses at o
 address on the same domain. It can never move mail to another domain. With step 4 the MX line is
 the first `Received` by that server at or below the first line naming `info@`. Headers the sender
 adds sit below the real MX line, so they can't move it. In the host's own lines Mailroom reads only
-the first `by` clause and the final `for` clause, so the text a host copies from the sender (the
-HELO name, the envelope sender and recipient) can't add either. A line it can't read with confidence
-between the `info@` line and the MX line keeps the mail on `info@`. The recipient on the MX line is
-final, even when it is `info@`, and nothing below that line is read. When the line names no single
-recipient, `To` and `Cc` decide.
+the first `by` clause and the address after the one `for`. Hosts copy text from the sender into
+those lines (the HELO name, the envelope sender and recipient), so a line where that text could
+have hidden a clause counts as unreadable. An unreadable line between the `info@` line and the MX
+line keeps the mail on `info@`. The recipient on the MX line is final, even when it is `info@`, and
+nothing below that line is read. If the MX line has a `for` clause that isn't one readable address,
+the mail stays on `info@`. If it has none (Postfix leaves it out for a message to several
+addresses), `To` and `Cc` decide.
 
 The name in step 4 has to match the host's real MX line. One that matches none of the host's lines
 lets a line the sender planted match instead. After setting it, send a test message to another

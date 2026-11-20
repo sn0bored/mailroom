@@ -27,17 +27,12 @@ module Intake
     # original recipient.
     ORIGINAL_RECIPIENT_HEADERS = %w[X-Original-To X-Gm-Original-To X-Delivered-To Envelope-To X-Envelope-To Delivered-To].freeze
     ADDRESS = /[A-Z0-9._%+'-]+@[A-Z0-9.-]+\.[A-Z]{2,}/i
-    # Envelope headers and for clauses carry whatever local part the host accepted (=, #, /, UTF-8 and
-    # so on). They are read after quoted strings and comments are blanked, so an "@" inside a quoted
-    # local part never counts; such a recipient still names its domain.
-    ENVELOPE_ADDRESS = /[^\s<>;,()@"]+@[A-Z0-9.-]+\.[A-Z]{2,}/i
-    NAMED_DOMAIN = /@([A-Z0-9.-]+\.[A-Z]{2,})/i
-    # The for clause a host writes is the last clause before the date. Text the sender chose (the HELO
-    # name, the MAIL FROM) lands in earlier positions, so only the final clause counts. "< @domain>"
-    # and a bare "@domain" (Exim writes no brackets) are recipients whose quoted local part was blanked.
-    FOR_ITEM = /(?:<\s*[^\s<>;,()@]*\s*@[^\s<>;,()@]+\s*>|[^\s<>;,()@]*@[^\s<>;,()@]+)/
-    FINAL_FOR = /(?:\A|\s)for\s+(#{FOR_ITEM}(?:[\s,]+#{FOR_ITEM})*)[\s,]*\z/i
+    DOMAIN = /\A[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?\.[a-z]{2,}\z/
+    # A Received field as its host wrote it (received_hop). domains: every domain its for clause names.
     Hop = Struct.new(:by_host, :recipients, :domains, :ambiguous)
+    # A field read to look past a catch-all mailbox. A Received hop's addresses hold its recipient only
+    # when it names exactly one.
+    TraceField = Struct.new(:header, :addresses, :domains, :by_host, :ambiguous)
     # A message to thousands of our addresses should not store thousands of matches.
     MAX_MATCHES = 50
     MAX_TRACE = 100
@@ -71,11 +66,13 @@ module Intake
     # If that happens before anything locked, the host's recipient may be in the unreadable line, so
     # To/Cc don't decide either: the message is unrouted.
     def resolve
+      fields_in_document_order
+      if @headers_unreadable
+        return Result.new(primary: nil, routed_via: "unrouted", matches: [], trace: as_hashes([ [ "headers_unreadable", "" ] ]))
+      end
+
       envelope, locked, stopped = envelope_in_document_order
       addressed = ADDRESS_HEADERS.flat_map { |name| addresses_in(name) }
-      trace = as_hashes((envelope + addressed).first(MAX_TRACE))
-      trace << { "header" => "received_ambiguous", "address" => stopped } if stopped
-
       owned_envelope = envelope.select { |_, a| owned?(a) }
       owned_addressed = addressed.select { |_, a| owned?(a) }
       matches = (owned_envelope + owned_addressed).map(&:last).uniq.first(MAX_MATCHES)
@@ -85,14 +82,21 @@ module Intake
         owned_addressed = owned_addressed.select { |_, a| domain_of(a) == locked }
       end
 
+      notes = stopped ? [ [ "received_ambiguous", stopped ] ] : []
       if (hit = owned_envelope.first)
-        Result.new(primary: hit[1], routed_via: "hdr:#{envelope_label(hit[1], owned_envelope)}", matches: matches, trace: trace)
+        primary = hit[1]
+        routed_via = "hdr:#{envelope_label(hit[1], owned_envelope)}"
       elsif (hit = owned_addressed.first)
-        Result.new(primary: hit[1], routed_via: "to:#{hit[0]}", matches: matches, trace: trace)
+        primary = hit[1]
+        routed_via = "to:#{hit[0]}"
       else
-        trace << { "header" => "domain_unreadable", "address" => locked } if locked
-        Result.new(primary: nil, routed_via: "unrouted", matches: [], trace: trace)
+        notes << [ "domain_unreadable", locked ] if locked
+        primary = nil
+        routed_via = "unrouted"
+        matches = []
       end
+      trace = as_hashes((envelope + addressed).first(MAX_TRACE - notes.size) + notes)
+      Result.new(primary: primary, routed_via: routed_via, matches: matches, trace: trace)
     end
 
     # [[header, address]...] top down, the locked domain, and the by host of the line reading stopped at.
@@ -133,26 +137,16 @@ module Intake
     # Resent-To, where the mailbox counts.
     #
     # Without an MX host the scan cannot tell where the host's hops end, so it keeps reading below
-    # the MX hop. Two accepted residuals follow, both confined to the mailbox's own domain and no
-    # worse than a forged To: mail really sent to the mailbox can be relabelled by a trace header
-    # the sender planted below the MX hop, and so can mail whose MX hop names several recipients.
+    # the MX hop: mail sent to the mailbox, or to several addresses, can be relabelled on the same
+    # domain by a trace header the sender planted. No worse than a forged To.
     #
-    # With the domain's MX host set, the MX hop is the topmost Received by that host at or below
-    # the topmost trace field naming the mailbox. The host's forwarding hops sit above where it
-    # delivered to the mailbox, so they never count, even when they share the MX's parent domain.
-    # Headers the sender wrote sit below the real MX hop, so they can't move that starting point up
-    # past it. Inside the host's own lines, text copied from the SMTP session (HELO, MAIL FROM) is
-    # never read as a clause (received_hop), and if any Received from the starting point down to the
-    # MX hop is still ambiguous, the mailbox stays.
-    #
-    # The MX hop is final: its single "for" wins even when it names the mailbox, and nothing below it
-    # is read. If it names no single recipient, only the host-written fields above it count, then
-    # To/Cc. If it names an address off this domain, the mailbox stays. If no hop by that host is
-    # found the mailbox stays too, but only while the sender planted none: the setting has to name a
-    # host the real MX hop carries, or a Received planted below can match instead. A delivery hop
-    # below the mailbox stamp that carries the MX host's name matches first and keeps the mailbox,
-    # so name the MX server itself in that case. When the host writes nothing naming the mailbox, a
-    # stamp the sender planted can move the starting point down; that gets no more than a forged To.
+    # With the MX host set, the MX hop is the topmost Received by that host at or below the topmost
+    # trace field naming the mailbox, so the host's forwarding hops above that stamp never count.
+    # The MX hop is final and nothing below it is read: its one recipient wins even when it is the
+    # mailbox, and a for clause that isn't one readable recipient keeps the mailbox. Only a hop with
+    # no for clause at all leaves it to the fields above it, then To/Cc. Any ambiguous Received from
+    # the stamp to the MX hop keeps the mailbox, as does a recipient off this domain. The README's
+    # "Domains that keep a hosted mailbox" covers what the setting must name and what's left open.
     def look_past_catch_all_mailbox(result)
       mailbox = result.primary
       domain = domain_of(mailbox)
@@ -161,25 +155,26 @@ module Intake
       trace = result.trace + [ { "header" => "catch_all_mailbox", "address" => mailbox } ]
 
       if mx_host
-        delivered = fields.index { |_, addresses, _, _| addresses.include?(mailbox) } || 0
-        below = fields.drop(delivered).index { |header, _, by_hosts, _| header == "Received" && by_hosts.any? { |host| host_matches?(host, mx_host) } }
+        delivered = fields.index { |field| field.addresses.include?(mailbox) } || 0
+        below = fields.drop(delivered).index { |field| field.header == "Received" && field.by_host && host_matches?(field.by_host, mx_host) }
         if below.nil?
           return keep(result, trace + [ { "header" => "catch_all_mx_host_missing", "address" => mx_host } ])
         end
         mx_index = delivered + below
-        if fields[delivered..mx_index].any? { |_, _, _, ambiguous| ambiguous }
+        if fields[delivered..mx_index].any?(&:ambiguous)
           return keep(result, trace + [ { "header" => "catch_all_ambiguous_received", "address" => mailbox } ])
         end
-        mx_for = fields[mx_index][1]
-        if mx_for.size == 1
-          return keep(result, trace) unless domain_of(mx_for.first) == domain
-          return recovered(result, trace, "Received", mx_for.first) unless mx_for.first == mailbox
+        mx = fields[mx_index]
+        if mx.addresses.size == 1
+          return keep(result, trace) unless domain_of(mx.addresses.first) == domain
+          return recovered(result, trace, "Received", mx.addresses.first) unless mx.addresses.first == mailbox
           return keep(result, trace + [ { "header" => "Received", "address" => mailbox } ])
         end
+        return keep(result, trace + [ { "header" => "catch_all_mx_unreadable", "address" => mailbox } ]) if mx.domains.any?
         fields = fields.first(mx_index)
       end
 
-      hit = fields.flat_map { |header, addresses, _, _| addresses.map { |address| [ header, address ] } }
+      hit = fields.flat_map { |field| field.addresses.map { |address| [ field.header, address ] } }
                   .find { |_, address| domain_of(address) == domain && address != mailbox } ||
             ADDRESS_HEADERS.flat_map { |name| addresses_in(name) }.find { |_, address| domain_of(address) == domain }
       return keep(result, trace) if hit.nil? || hit[1] == mailbox
@@ -202,21 +197,21 @@ module Intake
       header_values(name).flat_map { |value| extract(value).map { |address| [ name, address ] } }
     end
 
-    # [header, addresses, by-hosts, ambiguous] for each trace field, top down. A Received hop counts
-    # only with a single recipient: one listing several does not say which this copy was for.
     def trace_fields
       fields_in_document_order.filter_map do |name, value|
         if name.casecmp?("Received")
           hop = received_hop(value)
-          [ "Received", hop.recipients.size == 1 ? hop.recipients : [], [ hop.by_host ].compact, hop.ambiguous ]
+          TraceField.new("Received", hop.recipients.size == 1 ? hop.recipients : [], hop.domains, hop.by_host, hop.ambiguous)
         elsif (header = ORIGINAL_RECIPIENT_HEADERS.find { |known| known.casecmp?(name) })
-          [ header, envelope_addresses(value).first, [], false ]
+          addresses, domains = envelope_addresses(value)
+          TraceField.new(header, addresses, domains, nil, false)
         end
       end
     end
 
     # The Mail gem regroups fields by name, which loses which hop wrote what. Read the raw header
-    # block instead, unfolding continuation lines. Stray 8-bit bytes are scrubbed, not fatal.
+    # block instead, unfolding continuation lines. Stray 8-bit bytes are scrubbed, not fatal. If the
+    # block can't be read at all, the message is unrouted rather than left to To/Cc.
     def fields_in_document_order
       @fields_in_document_order ||= begin
         raw = @mail.header.raw_source.to_s.dup.force_encoding(Encoding::UTF_8).scrub
@@ -229,30 +224,43 @@ module Intake
           end
         end
       rescue StandardError
+        @headers_unreadable = true
         []
       end
     end
 
-    # Reads one Received field the way its host wrote it: the host after the first "by" clause and
-    # the recipients of the final "for" clause before the date. The client's HELO name follows
-    # "from" and is the sender's choice, so a "by" there is not a clause. The field is ambiguous,
-    # carrying text the sender steered into it, when a comment or quoted string never closes, when
-    # it has a second "by" or "for" clause, or when a "by" follows its last ";".
-    def received_hop(value)
-      clean, closed = received_tokens(value)
+    def received_hop(value) = (@hops ||= {})[value] ||= read_received(value)
+
+    # Reads one Received field the way its host wrote it: the host after the first "by" clause and the
+    # recipients right after its one "for". The client's HELO name follows "from" and is the sender's
+    # choice, so a "by" there is not a clause. The field is ambiguous, carrying text the sender
+    # steered into it, when a comment or quoted string never closes; when it has a second "by" or
+    # "for" clause, a "for" with no address after it, or a "by" after its last ";"; or, on a line
+    # with a from clause (where HELO, MAIL FROM and RCPT text land), when a comment or quoted string
+    # hides a "by" or "for" word.
+    def read_received(value)
+      clean, closed, hidden = blank_comments_and_quotes(value)
       last = clean.rindex(";")
       tokens = (last ? clean[0...last] : clean).split
       start = tokens.first&.casecmp?("from") ? 2 : 0
-      ambiguous = !closed || tokens.drop(start).count { |token| token.casecmp?("by") } > 1 ||
-                  (last && clean[(last + 1)..].split.any? { |token| token.casecmp?("by") })
       by = by_position(tokens, start)
-      return Hop.new(nil, [], [], ambiguous ? true : false) if by.nil? || tokens[by + 1].nil?
+      by_host = by && tokens[by + 1]
+      rest = by_host ? tokens[(by + 2)..] : []
+      fors = rest.each_index.select { |i| rest[i].casecmp?("for") }
+      ambiguous = [
+        !closed,
+        tokens.drop(start).count { |token| token.casecmp?("by") } > 1,
+        by_host&.casecmp?("by"),
+        fors.size > 1,
+        last && clean[(last + 1)..].split.any? { |token| token.casecmp?("by") },
+        start == 2 && hidden.split(/[\s()"<>]+/).any? { |word| word.casecmp?("by") || word.casecmp?("for") }
+      ].any?
+      return Hop.new(nil, [], [], ambiguous) unless by_host
 
-      rest = tokens[(by + 2)..]
-      ambiguous ||= tokens[by + 1].casecmp?("by") || rest.count { |token| token.casecmp?("for") } > 1
-      clause = rest.join(" ")[FINAL_FOR, 1].to_s
-      Hop.new(tokens[by + 1].downcase.chomp("."), clause.scan(ENVELOPE_ADDRESS).map(&:downcase).uniq,
-              clause.scan(NAMED_DOMAIN).flatten.map(&:downcase).uniq, ambiguous ? true : false)
+      items = fors.empty? ? [] : rest[(fors.first + 1)..].take_while { |token| token.include?("@") || token.match?(/\A[<>,]+\z/) }
+      ambiguous ||= fors.any? && items.none? { |token| token.include?("@") }
+      addresses, domains = addresses_and_domains(items.join(" "))
+      Hop.new(by_host.downcase.chomp("."), addresses, domains, ambiguous)
     rescue StandardError
       Hop.new(nil, [], [], true)
     end
@@ -262,26 +270,46 @@ module Intake
         (1 if start == 2 && tokens[1]&.casecmp?("by")) # "from (comment) by host": no HELO name
     end
 
-    # Addresses and the domains named in an envelope header, read like a for clause.
     def envelope_addresses(value)
-      clean, = received_tokens(value.to_s)
-      [ clean.scan(ENVELOPE_ADDRESS).map(&:downcase).uniq, clean.scan(NAMED_DOMAIN).flatten.map(&:downcase).uniq ]
+      clean, = blank_comments_and_quotes(value.to_s)
+      addresses_and_domains(clean)
+    end
+
+    # Address tokens in envelope text whose comments and quoted strings are blanked. Hosts accept any
+    # local part (=, #, /, UTF-8 and so on), so the local part is taken as is. The domain is what
+    # follows a token's last "@", so an "@" inside a local part never picks it. A token whose local
+    # part is empty (a quoted one was blanked) or holds another "@" or a bracket still names its
+    # domain, but gives no address.
+    def addresses_and_domains(text)
+      addresses = []
+      domains = []
+      text.split(/[\s<>,;]+/).each do |token|
+        local, at, domain = token.rpartition("@")
+        domain = domain.downcase.chomp(".")
+        next if at.empty? || !domain.match?(DOMAIN)
+
+        domains << domain
+        addresses << "#{local.downcase}@#{domain}" unless local.empty? || local.match?(/[@()"\\\[\]]/)
+      end
+      [ addresses.uniq, domains.uniq ]
     end
 
     # Comments can nest, and both comments and quoted strings allow escaped characters. Each is
     # replaced with whitespace so removing one cannot join two tokens into a clause. A quoted string
     # inside a comment is opaque too: hosts copy the MAIL FROM into comments such as
-    # (envelope-from <"a) b"@example.net>) without escaping its parentheses. The second value says
-    # whether every comment and quoted string was closed.
-    def received_tokens(value)
+    # (envelope-from <"a) b"@example.net>) without escaping its parentheses. Returns the blanked text,
+    # whether every comment and quoted string closed, and the text they held.
+    def blank_comments_and_quotes(value)
       clean = +""
+      hidden = +""
       depth = 0
       quoted = false
       escaped = false
       value.each_char do |char|
+        inside = depth.positive? || quoted
         if escaped
           escaped = false
-        elsif (depth.positive? || quoted) && char == "\\"
+        elsif inside && char == "\\"
           escaped = true
         elsif quoted
           quoted = false if char == '"'
@@ -297,8 +325,9 @@ module Intake
         else
           clean << char
         end
+        hidden << char if inside
       end
-      [ clean, depth.zero? && !quoted ]
+      [ clean, depth.zero? && !quoted, hidden ]
     end
 
     def domain_of(address) = address.to_s.split("@").last.to_s

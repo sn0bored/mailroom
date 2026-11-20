@@ -11,4 +11,17 @@ module MailHeaders
       end
     end
   end
+
+  # The first From header's address, lowercased, or nil. Read leniently: a From the Mail gem can't
+  # parse still names its sender, so a malformed one can't dodge a sender block.
+  def self.sender_address(raw)
+    value = fields(raw).find { |name, _| name == "from" }&.last.to_s.dup.force_encoding(Encoding::UTF_8).scrub
+    parsed = begin
+      Array(Mail::Field.new("From", value).field.addresses).first
+    rescue StandardError
+      nil
+    end
+    address = parsed || value[/<\s*([^<>\s]+@[^<>\s]+?)\s*>/, 1] || value[/[^\s<>()",;:]+@[^\s<>()",;:]+/]
+    address.to_s.downcase.presence
+  end
 end

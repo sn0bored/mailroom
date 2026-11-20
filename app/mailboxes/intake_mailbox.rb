@@ -152,25 +152,30 @@ class IntakeMailbox < ApplicationMailbox
       routing_trace: [ { "header" => "mime_depth", "address" => "over #{MAX_MIME_DEPTH} levels, not parsed" } ],
       forward_status: "skipped:mime_too_deep",
       subject: (mail.subject rescue nil),
-      from_address: (Array(mail.from).first.to_s.downcase.presence rescue nil)
+      from_address: sender,
+      blocked: blocked_sender?
     )
   end
 
-  # A blocked sender stays blocked even when routing fails, so a crafted header can't dodge the block.
   def store_fallback(error)
     Rails.logger.error("[intake] inbound_email #{inbound_email.id} failed: #{error.class}")
     return if Message.exists?(inbound_email_id: inbound_email.id)
-    from = (Array(mail.from).first.to_s.downcase.presence rescue nil)
     Message.create!(
       inbound_email: inbound_email,
       routed_via: "error",
       received_at: Time.current,
       parse_error: error.class.name,
       subject: (mail.subject rescue nil),
-      from_address: from,
-      blocked: (BlockedSender.blocks?(from) rescue false)
+      from_address: sender,
+      blocked: blocked_sender?
     )
   rescue StandardError => e
     Rails.logger.error("[intake] fallback store failed for inbound_email #{inbound_email.id}: #{e.class}")
   end
+
+  # The paths that store a message without parsing it still record the sender and keep their block,
+  # read the same lenient way MessageBuilder reads it.
+  def sender = (MailHeaders.sender_address(inbound_email.source) rescue nil)
+
+  def blocked_sender? = (BlockedSender.blocks?(sender) rescue false)
 end

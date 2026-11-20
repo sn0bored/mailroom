@@ -484,6 +484,33 @@ class IntakeMailboxTest < ActiveSupport::TestCase
     assert_equal [ "error", true, "alice@sender.example.net" ], [ message.routed_via, message.blocked?, message.from_address ]
   end
 
+  test "a malformed From still names the sender, so the block holds" do
+    BlockedSender.create!(pattern: "sender.example.net")
+    message = receive_source("X-Original-To: abc123hash@inbound.postmarkapp.com\n" +
+                             forwarded_source.sub("From: Alice Example <alice@sender.example.net>", "From: alice@sender.example.net ("))
+    assert_equal [ "alice@sender.example.net", true ], [ message.from_address, message.blocked? ]
+  end
+
+  test "with two From fields the block reads the first, as the message does" do
+    BlockedSender.create!(pattern: "sender.example.net")
+    message = receive_source("X-Original-To: abc123hash@inbound.postmarkapp.com\n" +
+                             forwarded_source.sub("From: Alice Example <alice@sender.example.net>",
+                                                  "From: alice@sender.example.net (\nFrom: Bob <bob@other.example>"))
+    assert_equal [ "alice@sender.example.net", true ], [ message.from_address, message.blocked? ]
+  end
+
+  test "mail too deep to parse still keeps the sender's block" do
+    BlockedSender.create!(pattern: "sender.example.net")
+    body = +""
+    33.times { |i| body << "Content-Type: multipart/mixed; boundary=\"b#{i}\"\n\n--b#{i}\n" }
+    body << "Content-Type: text/plain\n\nleaf\n"
+    32.downto(0) { |i| body << "--b#{i}--\n" }
+    message = receive_source("X-Original-To: hello@example.org\nFrom: Mallory <m@sender.example.net>\nTo: hello@example.org\n" \
+                             "Subject: nest\nMessage-ID: <nest-33@sender.example.net>\nMIME-Version: 1.0\n" + body)
+    assert_equal "MimeTooDeep", message.parse_error
+    assert_equal [ "m@sender.example.net", true ], [ message.from_address, message.blocked? ]
+  end
+
   test "a bare Received: from line does not break routing" do
     message = receive_source("X-Original-To: abc123hash@inbound.postmarkapp.com
 " +
