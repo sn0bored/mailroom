@@ -109,7 +109,7 @@ names no single recipient, `To` and `Cc` decide.
 
 ## Setup
 
-Requirements: Ruby 3.3 (any version manager that puts it on `PATH`), SQLite 3, a Postmark account with
+Requirements: Ruby 3.3.14 or later (any version manager that puts it on `PATH`; earlier 3.3 releases have CVE-2026-132825), SQLite 3, a Postmark account with
 inbound processing (the server token is all Mailroom needs; it never asks for your account token), and
 a public HTTPS URL for the webhook. To try it on a laptop first, without Postmark, use the development
 setup in [CONTRIBUTING.md](CONTRIBUTING.md).
