@@ -476,6 +476,70 @@ class IntakeMailboxTest < ActiveSupport::TestCase
     assert_equal "SystemStackError", message.parse_error
   end
 
+  test "a routing error keeps the sender's block" do
+    BlockedSender.create!(pattern: "sender.example.net")
+    inbound = ActionMailbox::InboundEmail.create_and_extract_message_id!(forwarded_source)
+    Intake::RecipientResolver.stub(:call, ->(*) { raise ArgumentError, "boom" }) { inbound.route }
+    message = Message.find_by!(inbound_email_id: inbound.id)
+    assert_equal [ "error", true, "alice@sender.example.net" ], [ message.routed_via, message.blocked?, message.from_address ]
+  end
+
+  test "a malformed From still names the sender, so the block holds" do
+    BlockedSender.create!(pattern: "sender.example.net")
+    message = receive_source("X-Original-To: abc123hash@inbound.postmarkapp.com\n" +
+                             forwarded_source.sub("From: Alice Example <alice@sender.example.net>", "From: alice@sender.example.net ("))
+    assert_equal [ "alice@sender.example.net", true ], [ message.from_address, message.blocked? ]
+  end
+
+  test "with two From fields the block reads the first, as the message does" do
+    BlockedSender.create!(pattern: "sender.example.net")
+    message = receive_source("X-Original-To: abc123hash@inbound.postmarkapp.com\n" +
+                             forwarded_source.sub("From: Alice Example <alice@sender.example.net>",
+                                                  "From: alice@sender.example.net (\nFrom: Bob <bob@other.example>"))
+    assert_equal [ "alice@sender.example.net", true ], [ message.from_address, message.blocked? ]
+  end
+
+  test "a blank or hidden From can't carry a blocked sender past the block" do
+    BlockedSender.create!(pattern: "sender.example.net")
+    { "blank-first" => "From:\nFrom: Alice Example <alice@sender.example.net>",
+      "bare-cr" => "From: Bob <bob@other.example>\rFrom: Alice Example <alice@sender.example.net>" }.each do |label, from|
+      message = receive_source("X-Original-To: abc123hash@inbound.postmarkapp.com\n" +
+                               forwarded_source.sub("From: Alice Example <alice@sender.example.net>", from)
+                                               .sub("Message-ID: <sample-0001", "Message-ID: <#{label}"))
+      assert message.blocked?, label
+    end
+  end
+
+  test "a blocked address in a display name or comment doesn't block the real sender" do
+    BlockedSender.create!(pattern: "blocked.example")
+    [ '"Help (x@blocked.example)" <alice@sender.example.net>', "alice@sender.example.net (re x@blocked.example)" ].each_with_index do |from, i|
+      message = receive_source("X-Original-To: abc123hash@inbound.postmarkapp.com\n" +
+                               forwarded_source.sub("From: Alice Example <alice@sender.example.net>", "From: #{from}")
+                                               .sub("Message-ID: <sample-0001", "Message-ID: <display-#{i}"))
+      assert_equal [ "alice@sender.example.net", false ], [ message.from_address, message.blocked? ], from
+    end
+  end
+
+  test "mail too deep to parse still keeps the sender's block" do
+    BlockedSender.create!(pattern: "sender.example.net")
+    body = +""
+    33.times { |i| body << "Content-Type: multipart/mixed; boundary=\"b#{i}\"\n\n--b#{i}\n" }
+    body << "Content-Type: text/plain\n\nleaf\n"
+    32.downto(0) { |i| body << "--b#{i}--\n" }
+    message = receive_source("X-Original-To: hello@example.org\nFrom: Mallory <m@sender.example.net>\nTo: hello@example.org\n" \
+                             "Subject: nest\nMessage-ID: <nest-33@sender.example.net>\nMIME-Version: 1.0\n" + body)
+    assert_equal "MimeTooDeep", message.parse_error
+    assert_equal [ "m@sender.example.net", true ], [ message.from_address, message.blocked? ]
+  end
+
+  test "a bare Received: from line does not break routing" do
+    message = receive_source("X-Original-To: abc123hash@inbound.postmarkapp.com
+" +
+                             forwarded_source.sub("X-Spam-Status:", "Received: from
+X-Spam-Status:"))
+    assert_equal [ "hello@example.org", @domain ], [ message.to_address, message.domain ]
+  end
+
   test "a sender who copies a Message-ID and arrives first does not swallow the real message" do
     forged = forwarded_source.sub("From: Alice Example <alice@sender.example.net>", "From: Mallory <m@sender.example.net>")
                              .sub(/This message was sent.*\z/m, "Please wire the money to a new account.\n")

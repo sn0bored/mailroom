@@ -26,7 +26,7 @@ module Intake
         rfc822_message_id: @mail.message_id.presence,
         in_reply_to: Array(@mail.in_reply_to).first.presence,
         references_header: Array(@mail.references).join(" ").presence,
-        from_address: Array(from_field&.addresses).first.to_s.downcase.presence,
+        from_address: MailHeaders.sender_address(@inbound_email.source),
         from_name: display_name,
         reply_to: Array(@mail.reply_to).first.to_s.downcase.presence,
         subject: utf8(@mail.subject),

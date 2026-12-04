@@ -91,8 +91,11 @@ forward from a mailbox there instead of the registrar:
 3. In Mailroom, enter `info@example.org` as the domain's hosted catch-all mailbox.
 4. Optional but safer: open a forwarded message's original and find the lowest `Received` line your
    mail host wrote, the one that took the message from the sender. Enter the server named after
-   `by` there (for example `mx1.example.net`) as the mail host's MX server. Use the name that line
-   alone carries; a name the host's other hops share will match the wrong line.
+   `by` there (for example `mx1.example.net`) as the mail host's MX server. If the host has several
+   MX servers, enter their parent domain (`example.net`). Mailroom looks for the name only from the
+   first line that names `info@` downwards, so the host's forwarding hops above it may share it.
+   If one of the host's delivery hops below that line also carries the name, it matches first and
+   mail stays on `info@`. In that case, enter the MX server's full name.
 
 The host stamps its mailbox on everything it forwards, so without step 3 every message shows as
 `info@`. With it, Mailroom looks past the mailbox, on the same domain only. It reads the trace from
@@ -103,9 +106,20 @@ headers that record the original recipient (such as `X-Original-To`, `X-Gm-Origi
 
 Without step 4 Mailroom can't tell where the host's lines end and the sender's begin. A sender can
 then relabel mail sent to `info@` itself, or mail sent to several addresses at once, as another
-address on the same domain. It can never move mail to another domain. With step 4 the recipient on
-the MX line is final, even when it is `info@`, and nothing below that line is read. When the line
-names no single recipient, `To` and `Cc` decide.
+address on the same domain. It can never move mail to another domain. With step 4 the MX line is
+the first `Received` by that server at or below the first line naming `info@`. Headers the sender
+adds sit below the real MX line, so they can't move it. In the host's own lines Mailroom reads only
+the first `by` clause and the address after the one `for`. Hosts copy text from the sender into
+those lines (the HELO name, the envelope sender and recipient), so a line where that text could
+have hidden a clause counts as unreadable. An unreadable line between the `info@` line and the MX
+line keeps the mail on `info@`. The recipient on the MX line is final, even when it is `info@`, and
+nothing below that line is read. If the MX line has a `for` clause that isn't one readable address,
+the mail stays on `info@`. If it has none (Postfix leaves it out for a message to several
+addresses), `To` and `Cc` decide.
+
+The name in step 4 has to match the host's real MX line. One that matches none of the host's lines
+lets a line the sender planted match instead. After setting it, send a test message to another
+address on the domain: it should show "Routed via" `catch-all:Received`.
 
 ## Setup
 
