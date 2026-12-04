@@ -65,12 +65,12 @@ not total disk use: five concurrent 99 MB uploads held about 472 MiB of temporar
 Chunked uploads can consume space before reaching the size limit, too.
 
 Puma now uses a 10-second `first_data_timeout` and a 5-second `persistent_timeout`.
-In Puma 8.0.2, the former also applies while a body is incomplete; each incomplete read resets it.
+In Puma 8.1.4, the former also applies while a body is incomplete; each incomplete read that receives bytes resets it.
 The latter applies when waiting for another request on a keep-alive connection, including an
 incomplete next request, until the reactor resets it to `first_data_timeout`.
 These settings shorten stalled uploads, but neither is a total upload deadline or minimum data rate.
-A client that keeps trickling data can retain its file. See `lib/puma/server.rb:321-328,491-501,515-535`
-and cleanup in `lib/puma/client.rb:194-206,350-352` in the Puma 8.0.2 source.
+A client that keeps trickling data can retain its file. See `lib/puma/server.rb:329-337,543-553,567-591`
+and cleanup in `lib/puma/client.rb:215-227,412-414` in the Puma 8.1.4 source.
 
 The reference deployment uses Tailscale Funnel, which does not provide configurable request-body
 or per-client connection limits. Puma has no per-listener concurrent-connection cap. The timeouts
